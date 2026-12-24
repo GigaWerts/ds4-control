@@ -1,0 +1,132 @@
+#!/usr/bin/python3
+"""Installs the udev rules that grant the desktop user access to the DS4.
+
+Usage:
+  ds4-install-permissions --check USER   # exit 0 when everything is current
+  ds4-install-permissions USER           # apply (requires root via sudo/pkexec)
+"""
+
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+UDEV_RULE = "/etc/udev/rules.d/99-ds4-tool.rules"
+LEGACY_UDEV_RULE = "/etc/udev/rules.d/99-ds4-tool-led.rules"
+LED_HELPER = "/usr/local/bin/ds4-led-perms"
+
+
+def helper_content(user):
+    return (
+        "#!/bin/sh\n"
+        "[ -n \"$1\" ] || exit 0\n"
+        "for f in brightness max_brightness; do\n"
+        "    p=\"/sys/class/leds/$1/$f\"\n"
+        f"    [ -e \"$p\" ] && chown {user}:{user} \"$p\" 2>/dev/null\n"
+        "done\n"
+        "exit 0\n"
+    )
+
+
+def rules_content():
+    return (
+        'ACTION=="add|change", SUBSYSTEM=="leds", KERNELS=="input*", '
+        'RUN+="/usr/local/bin/ds4-led-perms %k"\n'
+        'SUBSYSTEM=="input", KERNEL=="event*", '
+        'ATTRS{name}=="*Wireless Controller Touchpad", TAG+="uaccess"\n'
+        'SUBSYSTEM=="hidraw", KERNELS=="*054C:05C4*", TAG+="uaccess"\n'
+        'SUBSYSTEM=="hidraw", KERNELS=="*054C:09CC*", TAG+="uaccess"\n'
+    )
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def resolve_user(raw):
+    user = raw or os.environ.get("SUDO_USER") or ""
+    if not user:
+        raise SystemExit("Informe o usuário: ds4-install-permissions USUARIO")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", user):
+        raise SystemExit(f"Usuário inválido: {user!r}")
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        raise SystemExit(f"Usuário não encontrado: {user}")
+    return user
+
+
+def is_current(user):
+    return (
+        read_text(LED_HELPER) == helper_content(user)
+        and read_text(UDEV_RULE) == rules_content()
+    )
+
+
+def run(command, check=False):
+    return subprocess.run(command, check=check, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True)
+
+
+def apply_rules(user):
+    with open(LED_HELPER, "w") as f:
+        f.write(helper_content(user))
+    os.chmod(LED_HELPER, 0o755)
+    os.chown(LED_HELPER, 0, 0)
+
+    with open(UDEV_RULE, "w") as f:
+        f.write(rules_content())
+    os.chmod(UDEV_RULE, 0o644)
+    os.chown(UDEV_RULE, 0, 0)
+    try:
+        os.remove(LEGACY_UDEV_RULE)
+    except FileNotFoundError:
+        pass
+
+    run(["udevadm", "control", "--reload-rules"])
+    for subsystem in ("leds", "input", "hidraw"):
+        run(["udevadm", "trigger", f"--subsystem-match={subsystem}"])
+
+    # Apply the ownership and ACL right away to already-connected devices.
+    import glob
+    for node in glob.glob("/sys/class/leds/input*:red") + \
+            glob.glob("/sys/class/leds/input*:green") + \
+            glob.glob("/sys/class/leds/input*:blue"):
+        if os.path.exists(node):
+            run([LED_HELPER, os.path.basename(node)])
+    for event in glob.glob("/dev/input/event*"):
+        name_file = os.path.join(
+            "/sys/class/input", os.path.basename(event), "device", "name"
+        )
+        name = read_text(name_file) or ""
+        if "Wireless Controller Touchpad" in name:
+            run(["setfacl", "-m", f"u:{user}:rw", event])
+
+
+def main():
+    args = sys.argv[1:]
+    check_only = False
+    if "--check" in args:
+        check_only = True
+        args.remove("--check")
+    user = resolve_user(args[0] if args else "")
+
+    if check_only:
+        return 0 if is_current(user) else 1
+
+    if os.geteuid() != 0:
+        print("Execute como root (sudo ou pkexec).", file=sys.stderr)
+        return 1
+
+    apply_rules(user)
+    print("Regras udev e permissões do LED atualizadas.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

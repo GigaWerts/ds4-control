@@ -1,0 +1,192 @@
+#!/usr/bin/python3
+"""Powers off the DualShock 4 by holding a button combo.
+
+The combo and hold time come from ~/.config/ds4-tool/config.json and can be
+changed in the DS4 Tool window. Reads /dev/input directly, no external
+dependencies, and disconnects the controller through bluetoothctl. Works over
+both Bluetooth and USB (where it only warns, since USB keeps the controller
+powered).
+
+Usage:
+  ds4-combo-off           # run the daemon
+  ds4-combo-off --status  # show the detected device and exit
+"""
+
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+for _path in (
+    os.path.dirname(os.path.realpath(__file__)),
+    os.path.expanduser("~/.local/lib/ds4-tool"),
+):
+    if os.path.isfile(os.path.join(_path, "ds4lib.py")) and _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import ds4lib  # noqa: E402
+
+EVENT = struct.Struct("llHHi")  # struct input_event (x86_64)
+EV_KEY = 1
+
+
+def config_mtime():
+    try:
+        return os.stat(ds4lib.CONFIG_PATH).st_mtime_ns
+    except OSError:
+        return None
+
+
+def power_off():
+    mac = ds4lib.detect_mac()
+    if not mac:
+        print("controle Bluetooth não encontrado", flush=True)
+        return
+    subprocess.run(
+        ["bluetoothctl", "disconnect", mac],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def reset_state(pressed, started, fired):
+    pressed.clear()
+    return None, False
+
+
+def run():
+    fd = None
+    device_path = None
+    pressed = set()
+    started = None
+    fired = False
+    buffer = bytearray()
+
+    cfg = ds4lib.load_config()
+    combo, hold = tuple(cfg["combo"]), cfg["hold"]
+    seen_mtime = config_mtime()
+
+    while True:
+        # Reload the combo on the fly when the config changes.
+        current_mtime = config_mtime()
+        if current_mtime != seen_mtime:
+            seen_mtime = current_mtime
+            cfg = ds4lib.load_config()
+            new_combo, new_hold = tuple(cfg["combo"]), cfg["hold"]
+            if new_combo != combo or new_hold != hold:
+                combo, hold = new_combo, new_hold
+                started, fired = reset_state(pressed, started, fired)
+                print(
+                    f"config atualizada: combo {combo}, hold {hold}s",
+                    flush=True,
+                )
+
+        if fd is None:
+            device = ds4lib.find_event_device()
+            if not device:
+                time.sleep(1)
+                continue
+            try:
+                fd = os.open(device, os.O_RDONLY)
+            except OSError:
+                time.sleep(1)
+                continue
+            device_path = device
+            pressed.clear()
+            started = None
+            fired = False
+            buffer.clear()
+            print(
+                f"escutando {device} (combo {combo}, hold {hold}s)",
+                flush=True,
+            )
+
+        # Reopen the device if the node vanished or was recreated.
+        if fd is not None and not ds4lib.fd_matches(fd, device_path):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+            device_path = None
+            continue
+
+        timeout = 0.1
+        if started is not None and not fired:
+            elapsed = time.monotonic() - started
+            timeout = max(0.001, min(0.1, hold - elapsed))
+
+        try:
+            ready, _, _ = select.select([fd], [], [], timeout)
+        except (OSError, ValueError):
+            os.close(fd)
+            fd = None
+            device_path = None
+            continue
+
+        if ready:
+            try:
+                data = os.read(fd, EVENT.size * 64)
+            except OSError:
+                os.close(fd)
+                fd = None
+                device_path = None
+                continue
+            if not data:
+                os.close(fd)
+                fd = None
+                device_path = None
+                continue
+            buffer.extend(data)
+            while len(buffer) >= EVENT.size:
+                chunk = bytes(buffer[:EVENT.size])
+                del buffer[:EVENT.size]
+                _sec, _usec, etype, code, value = EVENT.unpack(chunk)
+                if etype != EV_KEY:
+                    continue
+                if value == 1:
+                    pressed.add(code)
+                elif value == 0:
+                    pressed.discard(code)
+                    if code in combo:
+                        started = None
+                        fired = False
+
+                if not fired and all(c in pressed for c in combo):
+                    if started is None:
+                        started = time.monotonic()
+
+        if (
+            started is not None
+            and not fired
+            and time.monotonic() - started >= hold
+        ):
+            fired = True
+            if ds4lib.connection_type(device_path) == "usb":
+                print(
+                    "combo detectado, mas o controle está no cabo USB: "
+                    "desconecte o cabo para desligar",
+                    flush=True,
+                )
+            else:
+                print("combo detectado, desconectando", flush=True)
+                power_off()
+
+
+def main():
+    if "--status" in sys.argv[1:]:
+        device = ds4lib.find_event_device()
+        print(device or "não encontrado")
+        return 0 if device else 1
+    try:
+        run()
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

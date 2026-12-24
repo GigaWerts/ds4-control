@@ -1,0 +1,74 @@
+#!/usr/bin/python3
+"""Disconnects the DualShock 4; it powers itself off shortly after.
+
+Over USB the controller stays powered, so the script refuses to run and asks
+the user to unplug the cable instead.
+"""
+
+import os
+import subprocess
+import sys
+
+for _path in (
+    os.path.dirname(os.path.realpath(__file__)),
+    os.path.expanduser("~/.local/lib/ds4-tool"),
+):
+    if os.path.isfile(os.path.join(_path, "ds4lib.py")) and _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import ds4lib  # noqa: E402
+
+
+def main():
+    device = ds4lib.find_event_device()
+    if device and ds4lib.connection_type(device) == "usb":
+        print(
+            "Controle conectado por cabo USB — desconecte o cabo para desligá-lo.",
+            file=sys.stderr,
+        )
+        return 1
+
+    mac = ds4lib.detect_mac()
+    if not mac:
+        print("Controle DualShock 4 não encontrado (pareado?).", file=sys.stderr)
+        return 1
+
+    try:
+        info = subprocess.run(
+            ["bluetoothctl", "info", mac],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Falha ao consultar o bluetoothctl: {exc}", file=sys.stderr)
+        return 1
+    if info.returncode != 0:
+        print(f"Controle {mac} não encontrado (pareado?).", file=sys.stderr)
+        return 1
+
+    connected = any(
+        line.strip().lower() == "connected: yes"
+        for line in info.stdout.splitlines()
+    )
+    if not connected:
+        print(f"Controle {mac} já está desconectado.")
+        return 0
+
+    try:
+        subprocess.run(
+            ["bluetoothctl", "disconnect", mac],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Falha ao desconectar {mac}: {exc}", file=sys.stderr)
+        return 1
+    print(f"Desconectado: {mac}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

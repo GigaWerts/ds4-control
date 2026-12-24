@@ -1,0 +1,1097 @@
+#!/usr/bin/python3
+"""DS4 Tool — configure the DualShock 4 (LED, rumble, combo, touchpad).
+
+Recognizes the controller over both Bluetooth and USB and shows the battery
+level and charging state.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import pwd
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+for _path in (
+    os.path.dirname(os.path.realpath(__file__)),
+    os.path.expanduser("~/.local/lib/ds4-tool"),
+):
+    if os.path.isfile(os.path.join(_path, "ds4lib.py")) and _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from ds4lib import (  # noqa: E402
+    APP_ID,
+    APP_VERSION,
+    PRESETS,
+    SERVICE_NAME,
+    STATUS_LABELS,
+    autostart_enabled,
+    battery_info,
+    connection_type,
+    detect_mac,
+    find_event_device,
+    find_hidraw_device,
+    find_led_base,
+    find_touchpad_device,
+    load_config,
+    parse_hex_color,
+    save_config,
+    scale_color,
+    set_autostart,
+)
+
+COMBO_CHOICES = [
+    (314, "Share"),
+    (315, "Options"),
+    (310, "L1"),
+    (311, "R1"),
+    (312, "L2"),
+    (313, "R2"),
+    (317, "L3"),
+    (318, "R3"),
+    (316, "PS"),
+    (304, "Cruz (X)"),
+    (305, "Círculo"),
+    (307, "Triângulo"),
+    (308, "Quadrado"),
+]
+
+# x86_64 evdev constants
+EVIOCSFF = 0x40304580
+EVIOCRMFF = 0x40044581
+EV_FF = 0x15
+FF_RUMBLE = 0x50
+INPUT_EVENT = struct.Struct("llHHi")
+
+
+# --------------------------------------------------------------------------- #
+# Hardware
+# --------------------------------------------------------------------------- #
+
+def led_writable():
+    base = find_led_base()
+    return bool(base) and os.access(f"{base}:red/brightness", os.W_OK)
+
+
+def write_led(base, red, green, blue):
+    for color, value in (("red", red), ("green", green), ("blue", blue)):
+        with open(f"{base}:{color}/brightness", "w") as f:
+            f.write(str(max(0, min(255, int(value)))))
+
+
+def read_led(base):
+    values = []
+    for color in ("red", "green", "blue"):
+        try:
+            with open(f"{base}:{color}/brightness") as f:
+                values.append(int(f.read().strip()))
+        except (OSError, ValueError):
+            values.append(0)
+    return tuple(values)
+
+
+def rumble(path, strength, duration_ms):
+    """Vibrate through evdev force-feedback (the kernel handles HID)."""
+    magnitude = int(max(0, min(100, strength)) / 100 * 65535)
+    fd = os.open(path, os.O_RDWR)
+    try:
+        buf = bytearray(48)
+        struct.pack_into("<HhH", buf, 0, FF_RUMBLE, -1, 0)
+        struct.pack_into("<HH", buf, 6, 0, 0)          # trigger
+        struct.pack_into("<HH", buf, 10, duration_ms, 0)  # replay
+        # union field starts at offset 14: strong then weak magnitude
+        struct.pack_into("<HH", buf, 14, magnitude, magnitude)
+        fcntl.ioctl(fd, EVIOCSFF, buf)
+        # The kernel writes the assigned effect id back into the buffer.
+        effect_id = struct.unpack_from("<h", buf, 2)[0]
+        os.write(fd, INPUT_EVENT.pack(0, 0, EV_FF, effect_id, 1))
+        time.sleep(duration_ms / 1000)
+        os.write(fd, INPUT_EVENT.pack(0, 0, EV_FF, effect_id, 0))
+        fcntl.ioctl(fd, EVIOCRMFF, effect_id)
+    finally:
+        os.close(fd)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="ds4-tool",
+        description="Configura o DualShock 4 (LED, vibração, atalho e touchpad).",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {APP_VERSION}"
+    )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="mostra o diagnóstico do controle e sai",
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="com --check, imprime o diagnóstico em JSON",
+    )
+    parser.add_argument(
+        "--led", metavar="COR",
+        help="define a cor do LED (RRGGBB, #RGB ou off) e sai",
+    )
+    parser.add_argument(
+        "--brightness", type=int, default=100, metavar="0-100",
+        help="brilho para --led (padrão: 100)",
+    )
+    parser.add_argument(
+        "--rumble", nargs="?", const=500, type=int, default=None, metavar="MS",
+        help="vibra por MS milissegundos (padrão: 500) e sai",
+    )
+    parser.add_argument(
+        "--strength", type=int, default=70, metavar="0-100",
+        help="intensidade para --rumble (padrão: 70)",
+    )
+    parser.add_argument(
+        "--touchpad", choices=("on", "off", "status"),
+        help="consulta ou altera o touchpad como mouse e sai",
+    )
+    return parser
+
+
+def touchpad_cli(action):
+    cfg = load_config()
+    if action in ("on", "off"):
+        cfg["touchpad_mouse"] = action == "on"
+        try:
+            save_config(cfg)
+        except OSError as exc:
+            print(f"Não foi possível salvar a configuração: {exc}", file=sys.stderr)
+            return 1
+    device = find_touchpad_device()
+    state = "ativado" if cfg["touchpad_mouse"] else "desativado"
+    if action == "status":
+        print(f"touchpad:    {state}")
+        print(f"dispositivo: {device or 'nenhum'}")
+        if device:
+            print(f"acesso:      {'sim' if os.access(device, os.R_OK) else 'não'}")
+        return 0
+    print(f"Touchpad como mouse: {state}")
+    if not cfg["touchpad_mouse"] and device and not os.access(device, os.R_OK):
+        print(
+            "Sem permissão de acesso ao touchpad; rode ds4-install-permissions.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def led_cli(color_text, brightness):
+    try:
+        rgb = parse_hex_color(color_text)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not 0 <= brightness <= 100:
+        print("O brilho deve estar entre 0 e 100.", file=sys.stderr)
+        return 2
+    base = find_led_base()
+    if not base:
+        print("Nenhum controle conectado.", file=sys.stderr)
+        return 1
+    values = scale_color(rgb, brightness)
+    try:
+        write_led(base, *values)
+    except OSError as exc:
+        print(f"Não foi possível mudar o LED: {exc}", file=sys.stderr)
+        return 1
+    if rgb == (0, 0, 0):
+        print("LED: apagado")
+    else:
+        print(
+            "LED: #%02x%02x%02x (brilho %d%%)" % (*rgb, brightness)
+        )
+    return 0
+
+
+def rumble_cli(duration_ms, strength):
+    if not 0 <= strength <= 100:
+        print("A intensidade deve estar entre 0 e 100.", file=sys.stderr)
+        return 2
+    if not 10 <= duration_ms <= 10000:
+        print("A duração deve estar entre 10 e 10000 ms.", file=sys.stderr)
+        return 2
+    path = find_event_device()
+    if not path:
+        print("Nenhum controle conectado.", file=sys.stderr)
+        return 1
+    try:
+        rumble(path, strength, duration_ms)
+    except OSError as exc:
+        print(f"Vibração falhou: {exc}", file=sys.stderr)
+        return 1
+    print(f"Vibração: {strength}% por {duration_ms} ms")
+    return 0
+
+
+def check_cli(as_json):
+    event = find_event_device()
+    base = find_led_base()
+    touchpad = find_touchpad_device()
+    hidraw = find_hidraw_device()
+    cfg = load_config()
+    info = battery_info(wait=0.2)
+    mac = detect_mac()
+    connected = event is not None
+
+    if as_json:
+        payload = {
+            "version": APP_VERSION,
+            "connected": connected,
+            "connection": connection_type(event) if event else None,
+            "event": event,
+            "mac": mac,
+            "touchpad": touchpad,
+            "touchpad_mouse": cfg["touchpad_mouse"],
+            "led": base,
+            "led_writable": led_writable(),
+            "hidraw": hidraw,
+            "hidraw_readable": bool(hidraw) and os.access(hidraw, os.R_OK),
+            "battery": info,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if connected else 1
+
+    print(f"versão:    {APP_VERSION}")
+    print(f"evento:    {event or 'nenhum'}")
+    print(f"conexão:   {connection_type(event) if event else 'nenhuma'}")
+    print(f"mac:       {mac or '?'}")
+    print(f"touchpad:  {touchpad or 'nenhum'}")
+    print(f"mouse no touchpad: {'sim' if cfg['touchpad_mouse'] else 'não'}")
+    print(f"LED:       {base or 'nenhum'}")
+    print(f"pode LED:  {led_writable()}")
+    readable = bool(hidraw) and os.access(hidraw, os.R_OK)
+    print(f"hidraw:    {hidraw or 'nenhum'} (legível: {'sim' if readable else 'não'})")
+    if not info["available"]:
+        print(
+            "bateria:   nenhum controle conectado"
+            if not connected else "bateria:   sem informação"
+        )
+        return 0 if connected else 1
+
+    capacity = info["capacity"]
+    status_low = (info["status"] or "").lower()
+    unreadable = capacity == 0 and status_low in ("not charging", "unknown")
+    bucket = info["bucket"]
+    faixa = f" ({bucket[0]}–{bucket[1]}%)" if bucket else ""
+    shown = "indisponível" if unreadable else f"≈{capacity}%"
+    if unreadable:
+        faixa = ""
+    print(f"fonte:     {info['source']}")
+    print(
+        f"bateria:   {shown}{faixa} · status={info['status'] or '?'} · "
+        f"carregando={'sim' if info['charging'] else 'não'} · "
+        f"nível={info['level'] if info['level'] is not None else '?'}"
+    )
+    return 0 if connected else 1
+
+
+# --------------------------------------------------------------------------- #
+# Window
+# --------------------------------------------------------------------------- #
+
+class Ds4Window(Adw.ApplicationWindow):
+    LOW_BATTERY_ID = "ds4-low-battery"
+
+    def __init__(self, app):
+        super().__init__(application=app, title="Controle DS4")
+        self.set_default_size(540, 760)
+
+        self.event_path = None
+        self.led_base = None
+        self._connection = None
+        self._led_initialized = False
+        self._color = (0, 170, 255)
+        self._led_on = True
+        self._brightness = 100
+        self._low_notified = False
+
+        self.toasts = Adw.ToastOverlay()
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        self.page = Adw.PreferencesPage()
+        toolbar.set_content(self.page)
+        self.toasts.set_child(toolbar)
+        self.set_content(self.toasts)
+
+        self._install_css()
+        self._build_status()
+        self._build_permissions()
+        self._build_touchpad()
+        self._build_led()
+        self._build_rumble()
+        self._build_combo()
+        self._build_system()
+        self._build_about()
+
+        self.update_status()
+        GLib.timeout_add_seconds(2, self.update_status)
+
+    # -- helpers ----------------------------------------------------------- #
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast.new(text))
+
+    def alert(self, heading, body):
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("ok", "OK")
+        dialog.present(self)
+
+    def run_async(self, func, on_done=None):
+        def worker():
+            try:
+                result = func()
+                error = None
+            except Exception as exc:  # noqa: BLE001
+                result, error = None, exc
+
+            def finish():
+                if on_done:
+                    on_done(result, error)
+                return False
+
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _delayed_update(self):
+        self.update_status()
+        return False
+
+    # -- status ------------------------------------------------------------ #
+
+    def _build_status(self):
+        group = Adw.PreferencesGroup(title="Controle")
+        self.page.add(group)
+
+        self.status_row = Adw.ActionRow(title="Status", subtitle="Procurando…")
+        group.add(self.status_row)
+
+        self.battery_row = Adw.ActionRow(title="Bateria", subtitle="—")
+        battery_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        self.battery_icon = Gtk.Image()
+        self.battery_icon.set_pixel_size(20)
+        battery_box.append(self.battery_icon)
+        self.battery_bar = Gtk.LevelBar()
+        self.battery_bar.set_min_value(0)
+        self.battery_bar.set_max_value(100)
+        self.battery_bar.set_size_request(120, -1)
+        self.battery_bar.set_valign(Gtk.Align.CENTER)
+        self.battery_bar.add_css_class("ds4-battery")
+        self.battery_bar.add_offset_value("low", 20)
+        self.battery_bar.add_offset_value("high", 50)
+        battery_box.append(self.battery_bar)
+        self.battery_row.add_suffix(battery_box)
+        group.add(self.battery_row)
+
+        self.power_row = Adw.ActionRow(
+            title="Desligar controle",
+            subtitle="Desconecta e o controle apaga sozinho",
+        )
+        self.power_button = Gtk.Button(label="Desligar")
+        self.power_button.add_css_class("destructive-action")
+        self.power_button.set_valign(Gtk.Align.CENTER)
+        self.power_button.connect("clicked", self.on_power_off)
+        self.power_row.add_suffix(self.power_button)
+        group.add(self.power_row)
+
+        self.reconnect_row = Adw.ActionRow(
+            title="Reconectar",
+            subtitle="Útil quando o controle está ligado mas não conectou",
+        )
+        reconnect_button = Gtk.Button(label="Conectar")
+        reconnect_button.set_valign(Gtk.Align.CENTER)
+        reconnect_button.connect("clicked", self.on_reconnect)
+        self.reconnect_row.add_suffix(reconnect_button)
+        group.add(self.reconnect_row)
+
+    def on_reconnect(self, _button):
+        if self._connection == "usb":
+            self.toast("Controle já conectado via cabo")
+            return
+
+        def task():
+            mac = detect_mac()
+            if not mac:
+                raise RuntimeError("Controle não encontrado (pareado?)")
+            result = subprocess.run(
+                ["bluetoothctl", "connect", mac],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            return mac, result
+
+        def done(value, error):
+            if error:
+                self.alert("Falha ao conectar", str(error))
+                return
+            mac, result = value
+            output = (result.stdout or "") + (result.stderr or "")
+            lower = output.lower()
+            if (
+                result.returncode != 0
+                or "failed" in lower
+                or "not available" in lower
+            ):
+                self.alert(
+                    "Não foi possível conectar",
+                    output.strip() or "bluetoothctl falhou",
+                )
+            else:
+                self.toast(f"Conectando a {mac}…")
+                GLib.timeout_add_seconds(2, self._delayed_update)
+
+        self.run_async(task, done)
+
+    def on_power_off(self, _button):
+        if self._connection == "usb":
+            self.toast("No cabo, desconecte o USB para desligar o controle")
+            return
+
+        def task():
+            mac = detect_mac()
+            if not mac:
+                raise RuntimeError("Controle não encontrado (pareado?)")
+            result = subprocess.run(
+                ["bluetoothctl", "disconnect", mac],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            return mac, result
+
+        def done(value, error):
+            if error:
+                self.alert("Falha ao desconectar", str(error))
+                return
+            _mac, result = value
+            output = (result.stdout or "") + (result.stderr or "")
+            if result.returncode != 0 or "failed" in output.lower():
+                self.alert("Falha ao desconectar", output.strip() or "bluetoothctl falhou")
+            else:
+                self.toast("Controle desconectado")
+            self.update_status()
+
+        self.run_async(task, done)
+
+    def update_status(self):
+        self.event_path = find_event_device()
+        self.led_base = find_led_base()
+        self._connection = (
+            connection_type(self.event_path) if self.event_path else None
+        )
+        connected = self.event_path is not None
+        usb = self._connection == "usb"
+
+        if connected:
+            if usb:
+                self.status_row.set_subtitle("Conectado via cabo (USB)")
+            elif self._connection == "bluetooth":
+                self.status_row.set_subtitle("Conectado via Bluetooth")
+            else:
+                self.status_row.set_subtitle("Conectado")
+        else:
+            self.status_row.set_subtitle(
+                "Desconectado — aperte o PS ou conecte o cabo"
+            )
+
+        self.power_button.set_sensitive(connected and not usb)
+        self.power_row.set_subtitle(
+            "No cabo, desconecte o USB para desligar"
+            if usb else "Desconecta e o controle apaga sozinho"
+        )
+        self.reconnect_row.set_visible(not usb)
+
+        cfg = load_config()
+        if self.touchpad_row.get_active() != cfg["touchpad_mouse"]:
+            self.touchpad_row.handler_block_by_func(self.on_touchpad_toggle)
+            self.touchpad_row.set_active(cfg["touchpad_mouse"])
+            self.touchpad_row.handler_unblock_by_func(self.on_touchpad_toggle)
+        if self.low_battery_row.get_active() != cfg["low_battery_notify"]:
+            self.low_battery_row.handler_block_by_func(self.on_low_battery_toggle)
+            self.low_battery_row.set_active(cfg["low_battery_notify"])
+            self.low_battery_row.handler_unblock_by_func(self.on_low_battery_toggle)
+
+        self._update_battery(connected, self._connection, cfg)
+        self._update_led_availability()
+        self._update_permissions(cfg)
+        return True
+
+    @staticmethod
+    def _battery_icon_name(capacity, status, charging, connection):
+        if status.lower() == "full" or (
+            status.lower() == "not charging" and capacity == 100
+        ):
+            return "battery-full-charged-symbolic"
+        if capacity is None:
+            level = "good"
+        elif capacity >= 90:
+            level = "full"
+        elif capacity >= 40:
+            level = "good"
+        elif capacity >= 15:
+            level = "caution"
+        else:
+            level = "empty"
+        charging_icon = charging or (capacity is None and connection == "usb")
+        suffix = "-charging" if charging_icon else ""
+        return f"battery-{level}{suffix}-symbolic"
+
+    def _maybe_notify_battery(self, info, cfg):
+        app = self.get_application()
+        status = (info.get("status") or "").lower()
+        capacity = info.get("capacity")
+        low = (
+            status == "discharging"
+            and capacity is not None
+            and capacity <= 15
+        )
+        if low and cfg.get("low_battery_notify", True):
+            if not self._low_notified and app is not None:
+                self._low_notified = True
+                bucket = info.get("bucket")
+                detail = f"≈{capacity}%"
+                if bucket and bucket[0] != bucket[1]:
+                    detail += f" ({bucket[0]}–{bucket[1]}%)"
+                notification = Gio.Notification.new("Bateria fraca no DualShock 4")
+                notification.set_body(
+                    f"Carga {detail}. Conecte o cabo USB para recarregar."
+                )
+                notification.set_icon(Gio.ThemedIcon.new("input-gaming"))
+                notification.set_priority(Gio.NotificationPriority.NORMAL)
+                app.send_notification(self.LOW_BATTERY_ID, notification)
+        elif not low:
+            if self._low_notified:
+                self._low_notified = False
+                if app is not None:
+                    app.withdraw_notification(self.LOW_BATTERY_ID)
+
+    def _update_battery(self, connected, connection, cfg):
+        info = battery_info() if connected else None
+        if not connected or not info or not info["available"]:
+            self.battery_row.set_visible(False)
+            self._maybe_notify_battery({"status": "", "capacity": None}, cfg)
+            return
+
+        self.battery_row.set_visible(True)
+        capacity = info["capacity"]
+        status = info["status"]
+        label = STATUS_LABELS.get(status.lower(), status.lower())
+        bucket = info["bucket"]
+
+        details = []
+        unreadable = capacity == 0 and status.lower() in ("not charging", "unknown")
+        if unreadable:
+            details.append("leitura indisponível")
+        elif capacity is not None:
+            if bucket and bucket[0] != bucket[1]:
+                details.append(f"≈{capacity}% ({bucket[0]}–{bucket[1]}%)")
+            else:
+                details.append(f"{capacity}%")
+        if label:
+            details.append(label)
+        elif info["level_label"]:
+            details.append(f"nível {info['level_label']}")
+        if not details:
+            details.append(
+                "carregando" if connection == "usb" else "sem informação"
+            )
+        self.battery_row.set_subtitle(" · ".join(details))
+
+        self.battery_row.set_tooltip_text(
+            "O DualShock 4 informa a carga em 11 níveis (0 a 10), ou seja, "
+            "cada nível cobre cerca de 10%. O valor mostrado é o centro da "
+            "faixa e os parênteses são o intervalo real informado pelo "
+            "controle."
+        )
+
+        show_bar = capacity is not None and not unreadable
+        self.battery_bar.set_visible(show_bar)
+        if capacity is not None:
+            self.battery_bar.set_value(capacity)
+        self.battery_icon.set_from_icon_name(
+            self._battery_icon_name(capacity, status, info["charging"], connection)
+        )
+        self._maybe_notify_battery(info, cfg)
+
+    def _update_permissions(self, cfg=None):
+        cfg = cfg or load_config()
+        touchpad = find_touchpad_device()
+        needs_led = bool(self.led_base) and not led_writable()
+        wants_touchpad_off = cfg["touchpad_mouse"] is False
+        needs_touchpad = (
+            bool(touchpad)
+            and wants_touchpad_off
+            and not os.access(touchpad, os.R_OK)
+        )
+        self.permission_group.set_visible(needs_led or needs_touchpad)
+
+    # -- LED --------------------------------------------------------------- #
+
+    def _build_led(self):
+        self.led_group = Adw.PreferencesGroup(title="LED")
+        self.page.add(self.led_group)
+
+        self.led_placeholder = Adw.ActionRow(
+            title="Nenhum controle conectado",
+            subtitle="Ligue o controle (botão PS) ou conecte o cabo para configurar o LED",
+        )
+        self.led_group.add(self.led_placeholder)
+
+        self.color_row = Adw.ActionRow(title="Cor")
+        dialog = Gtk.ColorDialog(title="Cor do LED")
+        self.color_button = Gtk.ColorDialogButton()
+        self.color_button.set_dialog(dialog)
+        self.color_button.set_valign(Gtk.Align.CENTER)
+        self.color_button.connect("notify::rgba", self.on_color_changed)
+        self.color_row.add_suffix(self.color_button)
+        self.led_group.add(self.color_row)
+
+        presets_row = Adw.ActionRow(title="Cores rápidas")
+        box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        for index, (name, rgb) in enumerate(PRESETS):
+            button = Gtk.Button()
+            button.set_tooltip_text(name)
+            button.add_css_class("ds4dot")
+            button.add_css_class(f"ds4dot-{index}")
+            button.set_size_request(28, 28)
+            button.connect("clicked", lambda _b, c=rgb: self.set_color(c))
+            box.append(button)
+        presets_row.add_suffix(box)
+        self.presets_row = presets_row
+        self.led_group.add(presets_row)
+
+        self.brightness_row = Adw.ActionRow(title="Brilho")
+        self.brightness_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 0, 100, 1
+        )
+        self.brightness_scale.set_value(self._brightness)
+        self.brightness_scale.set_draw_value(False)
+        self.brightness_scale.set_size_request(180, -1)
+        self.brightness_scale.set_valign(Gtk.Align.CENTER)
+        self.brightness_scale.connect("value-changed", self.on_brightness_changed)
+        self.brightness_row.add_suffix(self.brightness_scale)
+        self.led_group.add(self.brightness_row)
+
+        self.led_switch_row = Adw.SwitchRow(
+            title="LED ligado", subtitle="Desliga a luz sem desconectar"
+        )
+        self.led_switch_row.set_active(True)
+        self.led_switch_row.connect("notify::active", self.on_led_switch)
+        self.led_group.add(self.led_switch_row)
+
+    def _build_permissions(self):
+        self.permission_group = Adw.PreferencesGroup(title="Permissões do sistema")
+        self.page.add(self.permission_group)
+
+        self.permission_row = Adw.ActionRow(
+            title="Habilitar LED e touchpad",
+            subtitle="Instala regras udev para o usuário atual (pede a senha)",
+        )
+        self.permission_button = Gtk.Button(label="Habilitar")
+        self.permission_button.add_css_class("suggested-action")
+        self.permission_button.set_valign(Gtk.Align.CENTER)
+        self.permission_button.connect("clicked", self.on_enable_permissions)
+        self.permission_row.add_suffix(self.permission_button)
+        self.permission_group.add(self.permission_row)
+        self.permission_group.set_visible(False)
+
+    def _install_css(self):
+        css = [
+            ".ds4dot { min-width: 22px; min-height: 22px; padding: 0;"
+            " border-radius: 999px; border: none; box-shadow: none; }",
+            "levelbar.ds4-battery block.low { background-color: #e01b24; }",
+            "levelbar.ds4-battery block.high { background-color: #f6d32d; }",
+        ]
+        for index, (_name, rgb) in enumerate(PRESETS):
+            css.append(
+                f".ds4dot-{index} {{ background-color: rgb({rgb[0]},{rgb[1]},{rgb[2]}); }}"
+            )
+        provider = Gtk.CssProvider()
+        provider.load_from_data("\n".join(css).encode())
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def _update_led_availability(self):
+        base = self.led_base
+        writable = led_writable()
+        if base is None:
+            self._led_initialized = False
+        elif not self._led_initialized:
+            red, green, blue = read_led(base)
+            if any((red, green, blue)):
+                self._color = (red, green, blue)
+                self._set_color_button(red, green, blue)
+                self._led_switch_row_set(True)
+            else:
+                self._led_switch_row_set(False)
+            self._led_initialized = True
+        for row in (self.color_row, self.brightness_row, self.led_switch_row,
+                    self.presets_row):
+            row.set_visible(bool(base) and writable)
+        self.led_placeholder.set_visible(not base)
+
+    def _led_switch_row_set(self, active):
+        self._led_on = active
+        self.led_switch_row.handler_block_by_func(self.on_led_switch)
+        self.led_switch_row.set_active(active)
+        self.led_switch_row.handler_unblock_by_func(self.on_led_switch)
+
+    def _set_color_button(self, red, green, blue):
+        rgba = Gdk.RGBA(
+            red=red / 255, green=green / 255, blue=blue / 255, alpha=1.0
+        )
+        self.color_button.handler_block_by_func(self.on_color_changed)
+        self.color_button.set_rgba(rgba)
+        self.color_button.handler_unblock_by_func(self.on_color_changed)
+
+    def _ensure_led_on(self):
+        if not self._led_on:
+            self._led_switch_row_set(True)
+
+    def set_color(self, rgb):
+        self._color = rgb
+        self._set_color_button(*rgb)
+        self._ensure_led_on()
+        self.apply_led()
+
+    def on_color_changed(self, button, _param):
+        rgba = button.get_rgba()
+        self._color = (
+            round(rgba.red * 255),
+            round(rgba.green * 255),
+            round(rgba.blue * 255),
+        )
+        self._ensure_led_on()
+        self.apply_led()
+
+    def on_brightness_changed(self, scale):
+        self._brightness = scale.get_value()
+        self._ensure_led_on()
+        self.apply_led()
+
+    def on_led_switch(self, row, _param):
+        self._led_on = row.get_active()
+        self.apply_led()
+
+    def apply_led(self):
+        if not self.led_base or not led_writable():
+            return
+        if not self._led_on:
+            values = (0, 0, 0)
+        else:
+            values = scale_color(self._color, self._brightness)
+        try:
+            write_led(self.led_base, *values)
+        except OSError as exc:
+            self.alert("Não foi possível mudar o LED", str(exc))
+
+    def on_enable_permissions(self, _button):
+        user = pwd.getpwuid(os.getuid()).pw_name
+        installer = os.path.expanduser("~/.local/bin/ds4-install-permissions")
+        if not os.path.exists(installer):
+            self.alert(
+                "Instalador ausente",
+                f"{installer} não encontrado. Rode install.sh primeiro.",
+            )
+            return
+
+        def task():
+            return subprocess.run(
+                ["pkexec", installer, user],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+
+        def done(result, error):
+            if error:
+                self.alert("Falha ao habilitar", str(error))
+            elif result.returncode in (126, 127):
+                self.toast("Pedido de senha cancelado")
+            elif result.returncode != 0:
+                message = (result.stderr or result.stdout or "").strip()
+                self.alert(
+                    "Falha ao habilitar",
+                    message or f"código de saída {result.returncode}",
+                )
+            else:
+                self.toast("Permissões aplicadas")
+            self.update_status()
+
+        self.run_async(task, done)
+
+    # -- touchpad ---------------------------------------------------------- #
+
+    def _build_touchpad(self):
+        group = Adw.PreferencesGroup(title="Touchpad")
+        self.page.add(group)
+
+        self.touchpad_row = Adw.SwitchRow(
+            title="Touchpad como mouse",
+            subtitle="Desligado, o touchpad para de mover o cursor e clicar;"
+            " o resto do controle continua igual",
+        )
+        self.touchpad_row.set_active(load_config()["touchpad_mouse"])
+        self.touchpad_row.connect("notify::active", self.on_touchpad_toggle)
+        group.add(self.touchpad_row)
+
+    def on_touchpad_toggle(self, row, _param):
+        config = load_config()
+        config["touchpad_mouse"] = row.get_active()
+        try:
+            save_config(config)
+        except OSError as exc:
+            self.alert("Não foi possível salvar", str(exc))
+            return
+        if row.get_active():
+            self.toast("Touchpad volta a mover o mouse")
+        else:
+            device = find_touchpad_device()
+            if device and not os.access(device, os.R_OK):
+                self.alert(
+                    "Permissão necessária",
+                    "Use “Habilitar” em Permissões do sistema para o app "
+                    "conseguir desativar o touchpad. A escolha já foi salva.",
+                )
+            self.toast("Touchpad desativado como mouse")
+        self.update_status()
+
+    # -- vibration --------------------------------------------------------- #
+
+    def _build_rumble(self):
+        group = Adw.PreferencesGroup(title="Vibração")
+        self.page.add(group)
+
+        self.strength_row = Adw.ActionRow(title="Intensidade")
+        self.strength_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 0, 100, 5
+        )
+        self.strength_scale.set_value(70)
+        self.strength_scale.set_draw_value(False)
+        self.strength_scale.set_size_request(180, -1)
+        self.strength_scale.set_valign(Gtk.Align.CENTER)
+        self.strength_row.add_suffix(self.strength_scale)
+        group.add(self.strength_row)
+
+        self.duration_row = Adw.SpinRow.new_with_range(100, 3000, 100)
+        self.duration_row.set_title("Duração")
+        self.duration_row.set_subtitle("milissegundos")
+        self.duration_row.set_value(500)
+        group.add(self.duration_row)
+
+        test_row = Adw.ActionRow(title="Testar", subtitle="Faz o controle vibrar")
+        self.test_button = Gtk.Button(label="Vibrar")
+        self.test_button.set_valign(Gtk.Align.CENTER)
+        self.test_button.connect("clicked", self.on_rumble)
+        test_row.add_suffix(self.test_button)
+        group.add(test_row)
+
+    def on_rumble(self, _button):
+        path = find_event_device()
+        if not path:
+            self.alert("Controle desconectado", "Ligue o controle e tente de novo.")
+            return
+        strength = self.strength_scale.get_value()
+        duration = int(self.duration_row.get_value())
+
+        def done(_result, error):
+            if error:
+                self.alert("Vibração falhou", str(error))
+
+        self.run_async(lambda: rumble(path, strength, duration), done)
+
+    # -- combo ------------------------------------------------------------- #
+
+    def _build_combo(self):
+        config = load_config()
+        group = Adw.PreferencesGroup(
+            title="Atalho para desligar",
+            description="Segure os botões marcados para desconectar o controle",
+        )
+        self.page.add(group)
+
+        self.combo_rows = {}
+        selected = set(config["combo"])
+        for code, label in COMBO_CHOICES:
+            row = Adw.SwitchRow(title=label)
+            row.set_active(code in selected)
+            group.add(row)
+            self.combo_rows[code] = row
+
+        self.hold_row = Adw.SpinRow.new_with_range(0.3, 3.0, 0.1)
+        self.hold_row.set_title("Segurar por")
+        self.hold_row.set_subtitle("segundos")
+        self.hold_row.set_digits(1)
+        self.hold_row.set_value(config["hold"])
+        group.add(self.hold_row)
+
+        save_row = Adw.ActionRow(title="Aplicar atalho")
+        save_button = Gtk.Button(label="Salvar")
+        save_button.add_css_class("suggested-action")
+        save_button.set_valign(Gtk.Align.CENTER)
+        save_button.connect("clicked", self.on_save_combo)
+        save_row.add_suffix(save_button)
+        group.add(save_row)
+
+    def on_save_combo(self, _button):
+        codes = [code for code, row in self.combo_rows.items() if row.get_active()]
+        if len(codes) < 2:
+            self.alert(
+                "Escolha pelo menos dois botões",
+                "O atalho precisa de uma combinação para não disparar sem querer.",
+            )
+            return
+
+        config = load_config()
+        config["combo"] = codes
+        config["hold"] = round(self.hold_row.get_value(), 1)
+        try:
+            save_config(config)
+        except OSError as exc:
+            self.alert("Não foi possível salvar o atalho", str(exc))
+            return
+
+        def done(result, error):
+            if error:
+                self.alert("Falha ao reiniciar o serviço", str(error))
+            elif result.returncode != 0:
+                message = (result.stderr or result.stdout or "").strip()
+                self.alert(
+                    "Falha ao reiniciar o serviço",
+                    message or f"código de saída {result.returncode}",
+                )
+            else:
+                self.toast("Atalho atualizado")
+
+        self.run_async(
+            lambda: subprocess.run(
+                ["systemctl", "--user", "restart", SERVICE_NAME],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            ),
+            done,
+        )
+
+    # -- system ------------------------------------------------------------ #
+
+    def _build_system(self):
+        group = Adw.PreferencesGroup(title="Sistema")
+        self.page.add(group)
+
+        self.autostart_row = Adw.SwitchRow(
+            title="Iniciar com o sistema",
+            subtitle="Abre esta janela ao entrar na sua conta",
+        )
+        self.autostart_row.set_active(autostart_enabled())
+        self.autostart_row.connect("notify::active", self.on_autostart_toggle)
+        group.add(self.autostart_row)
+
+        self.low_battery_row = Adw.SwitchRow(
+            title="Avisar bateria baixa",
+            subtitle="Mostra uma notificação do sistema aos 15%",
+        )
+        self.low_battery_row.set_active(load_config()["low_battery_notify"])
+        self.low_battery_row.connect("notify::active", self.on_low_battery_toggle)
+        group.add(self.low_battery_row)
+
+        self.services_row = Adw.ActionRow(
+            title="Segundo plano",
+            subtitle="Atalho de desligar e touchpad funcionam sem esta janela",
+        )
+        group.add(self.services_row)
+
+    def on_autostart_toggle(self, row, _param):
+        try:
+            set_autostart(row.get_active())
+        except OSError as exc:
+            self.alert("Não foi possível configurar a inicialização", str(exc))
+            return
+        self.toast(
+            "O DS4 Tool vai abrir junto com o sistema"
+            if row.get_active()
+            else "O DS4 Tool não abre mais sozinho"
+        )
+
+    def on_low_battery_toggle(self, row, _param):
+        config = load_config()
+        config["low_battery_notify"] = row.get_active()
+        try:
+            save_config(config)
+        except OSError as exc:
+            self.alert("Não foi possível salvar", str(exc))
+            return
+        self.toast(
+            "Aviso de bateria fraca ativado"
+            if row.get_active()
+            else "Aviso de bateria fraca desativado"
+        )
+
+    # -- about ------------------------------------------------------------- #
+
+    def _build_about(self):
+        group = Adw.PreferencesGroup(title="Sobre")
+        self.page.add(group)
+        row = Adw.ActionRow(
+            title="DS4 Tool",
+            subtitle=f"versão {APP_VERSION} · DualShock 4 via USB ou Bluetooth",
+        )
+        group.add(row)
+        hint = Adw.ActionRow(
+            title="Atalho de desligar",
+            subtitle="Também funciona sem esta janela: o serviço roda em segundo plano",
+        )
+        group.add(hint)
+
+
+class Ds4App(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
+        )
+
+    def do_activate(self):
+        window = self.get_active_window() or Ds4Window(self)
+        window.present()
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.json:
+        args.check = True
+    if args.check:
+        return check_cli(args.json)
+    if args.touchpad:
+        return touchpad_cli(args.touchpad)
+    if args.led is not None:
+        return led_cli(args.led, args.brightness)
+    if args.rumble is not None:
+        return rumble_cli(args.rumble, args.strength)
+    return Ds4App().run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

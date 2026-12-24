@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Disables the DualShock 4 touchpad as a mouse on the desktop.
+
+The touchpad is disabled by default: unless "touchpad_mouse" is explicitly
+true in ~/.config/ds4-tool/config.json, this daemon issues EVIOCGRAB on the
+controller touchpad device. The compositor (libinput) stops receiving events,
+so the touchpad no longer moves the cursor or clicks; the rest of the
+controller keeps working.
+
+Access to /dev/input/event* comes from the "uaccess" udev rule installed once
+by ds4-install-permissions; day-to-day use needs no sudo.
+
+No external dependencies: reads /sys/class/input and uses ioctl directly.
+"""
+
+import fcntl
+import os
+import sys
+import time
+
+for _path in (
+    os.path.dirname(os.path.realpath(__file__)),
+    os.path.expanduser("~/.local/lib/ds4-tool"),
+):
+    if os.path.isfile(os.path.join(_path, "ds4lib.py")) and _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import ds4lib  # noqa: E402
+
+EVIOCGRAB = 0x40044590  # _IOW('E', 0x90, int)
+
+
+def touchpad_should_be_off():
+    return not ds4lib.load_config()["touchpad_mouse"]
+
+
+def main():
+    fd = None
+    grabbed_path = None
+    last_error = None
+
+    while True:
+        device = ds4lib.find_touchpad_device()
+
+        # Drop the old fd if the device node vanished or was recreated.
+        if fd is not None and (
+            device is None or not ds4lib.fd_matches(fd, device)
+        ):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+            grabbed_path = None
+
+        wanted = touchpad_should_be_off() and device is not None
+
+        if wanted:
+            if fd is None or grabbed_path != device:
+                try:
+                    new_fd = os.open(device, os.O_RDONLY)
+                    try:
+                        fcntl.ioctl(new_fd, EVIOCGRAB, 1)
+                    except OSError:
+                        os.close(new_fd)
+                        raise
+                    fd = new_fd
+                    grabbed_path = device
+                    last_error = None
+                    print(f"touchpad desativado ({device})", flush=True)
+                except OSError as exc:
+                    message = f"falha ao desativar {device}: {exc}"
+                    if message != last_error:
+                        print(message, flush=True)
+                        last_error = message
+        else:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+                grabbed_path = None
+                last_error = None
+                print("touchpad reativado", flush=True)
+            elif not touchpad_should_be_off():
+                last_error = None
+
+        time.sleep(1)
+
+
+def status():
+    device = ds4lib.find_touchpad_device()
+    print(f"dispositivo: {device or 'nenhum'}")
+    print(f"touchpad:    {'desativado' if touchpad_should_be_off() else 'ativado'}")
+    if device:
+        print(f"acesso:      {'sim' if os.access(device, os.R_OK) else 'não'}")
+    return 0
+
+
+if __name__ == "__main__":
+    if "--status" in sys.argv[1:]:
+        sys.exit(status())
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
