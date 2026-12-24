@@ -24,12 +24,15 @@ gi.require_version("Gdk", "4.0")
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-for _path in (
-    os.path.dirname(os.path.realpath(__file__)),
-    os.path.expanduser("~/.local/lib/ds4-tool"),
-):
-    if os.path.isfile(os.path.join(_path, "ds4lib.py")) and _path not in sys.path:
-        sys.path.insert(0, _path)
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if os.path.isfile(os.path.join(_HERE, "ds4lib.py")):
+    if _HERE in sys.path:
+        sys.path.remove(_HERE)
+    sys.path.insert(0, _HERE)
+else:
+    _LIB = os.path.expanduser("~/.local/lib/ds4-tool")
+    if _LIB not in sys.path:
+        sys.path.insert(0, _LIB)
 
 from ds4lib import (  # noqa: E402
     APP_ID,
@@ -215,9 +218,7 @@ def led_cli(color_text, brightness):
     if rgb == (0, 0, 0):
         print("LED: apagado")
     else:
-        print(
-            "LED: #%02x%02x%02x (brilho %d%%)" % (*rgb, brightness)
-        )
+        print("LED: #%02x%02x%02x (brilho %d%%)" % (*rgb, brightness))
     return 0
 
 
@@ -311,8 +312,8 @@ class Ds4Window(Adw.ApplicationWindow):
     LOW_BATTERY_ID = "ds4-low-battery"
 
     def __init__(self, app):
-        super().__init__(application=app, title="Controle DS4")
-        self.set_default_size(540, 760)
+        super().__init__(application=app, title="DS4 Tool")
+        self.set_default_size(560, 780)
 
         self.event_path = None
         self.led_base = None
@@ -325,11 +326,29 @@ class Ds4Window(Adw.ApplicationWindow):
 
         self.toasts = Adw.ToastOverlay()
         toolbar = Adw.ToolbarView()
-        toolbar.add_top_bar(Adw.HeaderBar())
+
+        header = Adw.HeaderBar()
+        self.window_title = Adw.WindowTitle(
+            title="DS4 Tool", subtitle="DualShock 4"
+        )
+        header.set_title_widget(self.window_title)
+        menu_button = Gtk.MenuButton()
+        menu_button.set_icon_name("open-menu-symbolic")
+        menu_button.set_tooltip_text("Menu")
+        menu = Gio.Menu()
+        menu.append("Sobre o DS4 Tool", "win.about")
+        menu_button.set_menu_model(menu)
+        header.pack_end(menu_button)
+        toolbar.add_top_bar(header)
+
         self.page = Adw.PreferencesPage()
         toolbar.set_content(self.page)
         self.toasts.set_child(toolbar)
         self.set_content(self.toasts)
+
+        about_action = Gio.SimpleAction.new("about", None)
+        about_action.connect("activate", self.on_about)
+        self.add_action(about_action)
 
         self._install_css()
         self._build_status()
@@ -381,29 +400,106 @@ class Ds4Window(Adw.ApplicationWindow):
         group = Adw.PreferencesGroup(title="Controle")
         self.page.add(group)
 
-        self.status_row = Adw.ActionRow(title="Status", subtitle="Procurando…")
-        group.add(self.status_row)
+        # Connection hero
+        self.status_hero_row = Adw.PreferencesRow(
+            activatable=False, selectable=False
+        )
+        hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        hero.set_margin_top(14)
+        hero.set_margin_bottom(14)
+        hero.set_margin_start(16)
+        hero.set_margin_end(16)
 
-        self.battery_row = Adw.ActionRow(title="Bateria", subtitle="—")
-        battery_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        self.status_icon_box = Gtk.Box(
+            halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER
+        )
+        self.status_icon_box.set_size_request(64, 64)
+        self.status_icon_box.add_css_class("ds4-hero-icon")
+        self.status_icon = Gtk.Image.new_from_icon_name("input-gaming-symbolic")
+        self.status_icon.set_pixel_size(32)
+        self.status_icon_box.append(self.status_icon)
+        hero.append(self.status_icon_box)
+
+        text_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=3,
+            hexpand=True,
+            valign=Gtk.Align.CENTER,
+        )
+        self.status_title = Gtk.Label(
+            label="Nenhum controle conectado", xalign=0
+        )
+        self.status_title.add_css_class("title-3")
+        self.status_subtitle = Gtk.Label(
+            label="Ligue o controle pelo botão PS ou conecte o cabo USB",
+            xalign=0,
+        )
+        self.status_subtitle.add_css_class("dim-label")
+        self.status_subtitle.set_wrap(True)
+        self.status_subtitle.set_max_width_chars(40)
+        text_box.append(self.status_title)
+        text_box.append(self.status_subtitle)
+        hero.append(text_box)
+
+        self.connection_badge = Gtk.Label(label="Offline")
+        self.connection_badge.add_css_class("ds4-badge")
+        self.connection_badge.add_css_class("ds4-badge-offline")
+        self.connection_badge.set_valign(Gtk.Align.CENTER)
+        hero.append(self.connection_badge)
+
+        self.status_hero_row.set_child(hero)
+        group.add(self.status_hero_row)
+
+        # Battery card
+        self.battery_row = Adw.PreferencesRow(
+            activatable=False, selectable=False
+        )
+        battery_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        battery_box.set_margin_top(14)
+        battery_box.set_margin_bottom(14)
+        battery_box.set_margin_start(16)
+        battery_box.set_margin_end(16)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.battery_icon = Gtk.Image()
-        self.battery_icon.set_pixel_size(20)
-        battery_box.append(self.battery_icon)
+        self.battery_icon.set_pixel_size(28)
+        top.append(self.battery_icon)
+        self.battery_percent = Gtk.Label(label="—", xalign=0)
+        self.battery_percent.add_css_class("ds4-percent")
+        top.append(self.battery_percent)
+        self.battery_state = Gtk.Label(label="", xalign=1, hexpand=True)
+        self.battery_state.add_css_class("dim-label")
+        self.battery_state.set_valign(Gtk.Align.CENTER)
+        top.append(self.battery_state)
+        battery_box.append(top)
+
         self.battery_bar = Gtk.LevelBar()
         self.battery_bar.set_min_value(0)
         self.battery_bar.set_max_value(100)
-        self.battery_bar.set_size_request(120, -1)
-        self.battery_bar.set_valign(Gtk.Align.CENTER)
+        self.battery_bar.set_hexpand(True)
+        self.battery_bar.set_size_request(-1, 10)
         self.battery_bar.add_css_class("ds4-battery")
         self.battery_bar.add_offset_value("low", 20)
         self.battery_bar.add_offset_value("high", 50)
         battery_box.append(self.battery_bar)
-        self.battery_row.add_suffix(battery_box)
+
+        self.battery_details = Gtk.Label(label="", xalign=0)
+        self.battery_details.add_css_class("caption")
+        self.battery_details.add_css_class("dim-label")
+        self.battery_details.set_wrap(True)
+        battery_box.append(self.battery_details)
+
+        self.battery_row.set_child(battery_box)
+        self.battery_row.set_visible(False)
         group.add(self.battery_row)
 
+        # Actions
         self.power_row = Adw.ActionRow(
             title="Desligar controle",
             subtitle="Desconecta e o controle apaga sozinho",
+        )
+        self.power_row.add_prefix(
+            Gtk.Image.new_from_icon_name("system-shutdown-symbolic")
         )
         self.power_button = Gtk.Button(label="Desligar")
         self.power_button.add_css_class("destructive-action")
@@ -415,6 +511,9 @@ class Ds4Window(Adw.ApplicationWindow):
         self.reconnect_row = Adw.ActionRow(
             title="Reconectar",
             subtitle="Útil quando o controle está ligado mas não conectou",
+        )
+        self.reconnect_row.add_prefix(
+            Gtk.Image.new_from_icon_name("view-refresh-symbolic")
         )
         reconnect_button = Gtk.Button(label="Conectar")
         reconnect_button.set_valign(Gtk.Align.CENTER)
@@ -485,7 +584,10 @@ class Ds4Window(Adw.ApplicationWindow):
             _mac, result = value
             output = (result.stdout or "") + (result.stderr or "")
             if result.returncode != 0 or "failed" in output.lower():
-                self.alert("Falha ao desconectar", output.strip() or "bluetoothctl falhou")
+                self.alert(
+                    "Falha ao desconectar",
+                    output.strip() or "bluetoothctl falhou",
+                )
             else:
                 self.toast("Controle desconectado")
             self.update_status()
@@ -500,18 +602,46 @@ class Ds4Window(Adw.ApplicationWindow):
         )
         connected = self.event_path is not None
         usb = self._connection == "usb"
+        bluetooth = self._connection == "bluetooth"
+
+        for css_class in (
+            "ds4-badge-offline",
+            "ds4-badge-usb",
+            "ds4-badge-bluetooth",
+        ):
+            self.connection_badge.remove_css_class(css_class)
 
         if connected:
+            self.status_icon_box.remove_css_class("ds4-hero-icon-offline")
+            self.status_title.set_label("DualShock 4 conectado")
             if usb:
-                self.status_row.set_subtitle("Conectado via cabo (USB)")
-            elif self._connection == "bluetooth":
-                self.status_row.set_subtitle("Conectado via Bluetooth")
+                self.status_subtitle.set_label(
+                    "Cabo USB — LED, vibração e touchpad disponíveis"
+                )
+                self.connection_badge.set_label("USB")
+                self.connection_badge.add_css_class("ds4-badge-usb")
+                self.window_title.set_subtitle("DualShock 4 · USB")
+            elif bluetooth:
+                self.status_subtitle.set_label(
+                    "Sem fio via Bluetooth — bateria monitorada em segundo plano"
+                )
+                self.connection_badge.set_label("Bluetooth")
+                self.connection_badge.add_css_class("ds4-badge-bluetooth")
+                self.window_title.set_subtitle("DualShock 4 · Bluetooth")
             else:
-                self.status_row.set_subtitle("Conectado")
+                self.status_subtitle.set_label("Conexão HID ativa")
+                self.connection_badge.set_label("Conectado")
+                self.connection_badge.add_css_class("ds4-badge-usb")
+                self.window_title.set_subtitle("DualShock 4 · conectado")
         else:
-            self.status_row.set_subtitle(
-                "Desconectado — aperte o PS ou conecte o cabo"
+            self.status_icon_box.add_css_class("ds4-hero-icon-offline")
+            self.status_title.set_label("Nenhum controle conectado")
+            self.status_subtitle.set_label(
+                "Ligue o controle pelo botão PS ou conecte o cabo USB"
             )
+            self.connection_badge.set_label("Offline")
+            self.connection_badge.add_css_class("ds4-badge-offline")
+            self.window_title.set_subtitle("DualShock 4 · desconectado")
 
         self.power_button.set_sensitive(connected and not usb)
         self.power_row.set_subtitle(
@@ -594,27 +724,47 @@ class Ds4Window(Adw.ApplicationWindow):
         self.battery_row.set_visible(True)
         capacity = info["capacity"]
         status = info["status"]
-        label = STATUS_LABELS.get(status.lower(), status.lower())
+        status_low = status.lower()
+        label = STATUS_LABELS.get(status_low, status_low)
         bucket = info["bucket"]
+        unreadable = (
+            capacity == 0 and status_low in ("not charging", "unknown")
+        )
 
-        details = []
-        unreadable = capacity == 0 and status.lower() in ("not charging", "unknown")
         if unreadable:
-            details.append("leitura indisponível")
+            self.battery_percent.set_label("—")
+            details = "Leitura de bateria indisponível"
         elif capacity is not None:
+            detail_parts = []
             if bucket and bucket[0] != bucket[1]:
-                details.append(f"≈{capacity}% ({bucket[0]}–{bucket[1]}%)")
+                self.battery_percent.set_label(f"≈{capacity}%")
+                detail_parts.append(f"Faixa real {bucket[0]}–{bucket[1]}%")
             else:
-                details.append(f"{capacity}%")
+                self.battery_percent.set_label(f"{capacity}%")
+            if info["level_label"]:
+                detail_parts.append(f"nível {info['level_label']}")
+            if info["source"] == "hid":
+                detail_parts.append("leitura direta do controle")
+            else:
+                detail_parts.append("leitura do sistema")
+                if not label:
+                    detail_parts.append("aguardando relatório de carga")
+            details = " · ".join(detail_parts)
+        else:
+            self.battery_percent.set_label("—")
+            if info["level_label"]:
+                details = f"nível {info['level_label']}"
+            else:
+                details = "Sem informação de bateria"
+
         if label:
-            details.append(label)
-        elif info["level_label"]:
-            details.append(f"nível {info['level_label']}")
-        if not details:
-            details.append(
-                "carregando" if connection == "usb" else "sem informação"
-            )
-        self.battery_row.set_subtitle(" · ".join(details))
+            state_text = label[:1].upper() + label[1:]
+        elif unreadable:
+            state_text = "Indisponível"
+        else:
+            state_text = "Sem informação"
+        self.battery_state.set_label(state_text)
+        self.battery_details.set_label(details)
 
         self.battery_row.set_tooltip_text(
             "O DualShock 4 informa a carga em 11 níveis (0 a 10), ou seja, "
@@ -654,45 +804,67 @@ class Ds4Window(Adw.ApplicationWindow):
             title="Nenhum controle conectado",
             subtitle="Ligue o controle (botão PS) ou conecte o cabo para configurar o LED",
         )
+        self.led_placeholder.add_prefix(
+            Gtk.Image.new_from_icon_name("input-gaming-symbolic")
+        )
         self.led_group.add(self.led_placeholder)
 
         self.color_row = Adw.ActionRow(title="Cor")
+        self.color_row.add_prefix(
+            Gtk.Image.new_from_icon_name("color-select-symbolic")
+        )
         dialog = Gtk.ColorDialog(title="Cor do LED")
         self.color_button = Gtk.ColorDialogButton()
         self.color_button.set_dialog(dialog)
         self.color_button.set_valign(Gtk.Align.CENTER)
+        self.color_button.set_tooltip_text("Escolher cor do LED")
+        self.color_button.add_css_class("ds4-color-button")
         self.color_button.connect("notify::rgba", self.on_color_changed)
         self.color_row.add_suffix(self.color_button)
         self.led_group.add(self.color_row)
 
         presets_row = Adw.ActionRow(title="Cores rápidas")
-        box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        self.preset_buttons = []
         for index, (name, rgb) in enumerate(PRESETS):
             button = Gtk.Button()
             button.set_tooltip_text(name)
             button.add_css_class("ds4dot")
             button.add_css_class(f"ds4dot-{index}")
-            button.set_size_request(28, 28)
+            button.set_size_request(30, 30)
             button.connect("clicked", lambda _b, c=rgb: self.set_color(c))
             box.append(button)
+            self.preset_buttons.append(button)
         presets_row.add_suffix(box)
         self.presets_row = presets_row
         self.led_group.add(presets_row)
 
         self.brightness_row = Adw.ActionRow(title="Brilho")
+        self.brightness_row.add_prefix(
+            Gtk.Image.new_from_icon_name("display-brightness-symbolic")
+        )
+        brightness_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
         self.brightness_scale = Gtk.Scale.new_with_range(
             Gtk.Orientation.HORIZONTAL, 0, 100, 1
         )
         self.brightness_scale.set_value(self._brightness)
         self.brightness_scale.set_draw_value(False)
-        self.brightness_scale.set_size_request(180, -1)
+        self.brightness_scale.set_size_request(160, -1)
         self.brightness_scale.set_valign(Gtk.Align.CENTER)
         self.brightness_scale.connect("value-changed", self.on_brightness_changed)
-        self.brightness_row.add_suffix(self.brightness_scale)
+        brightness_box.append(self.brightness_scale)
+        self.brightness_value = Gtk.Label(label="100%")
+        self.brightness_value.set_width_chars(4)
+        self.brightness_value.add_css_class("numeric")
+        brightness_box.append(self.brightness_value)
+        self.brightness_row.add_suffix(brightness_box)
         self.led_group.add(self.brightness_row)
 
         self.led_switch_row = Adw.SwitchRow(
             title="LED ligado", subtitle="Desliga a luz sem desconectar"
+        )
+        self.led_switch_row.add_prefix(
+            Gtk.Image.new_from_icon_name("display-brightness-symbolic")
         )
         self.led_switch_row.set_active(True)
         self.led_switch_row.connect("notify::active", self.on_led_switch)
@@ -706,6 +878,9 @@ class Ds4Window(Adw.ApplicationWindow):
             title="Habilitar LED e touchpad",
             subtitle="Instala regras udev para o usuário atual (pede a senha)",
         )
+        self.permission_row.add_prefix(
+            Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+        )
         self.permission_button = Gtk.Button(label="Habilitar")
         self.permission_button.add_css_class("suggested-action")
         self.permission_button.set_valign(Gtk.Align.CENTER)
@@ -716,10 +891,36 @@ class Ds4Window(Adw.ApplicationWindow):
 
     def _install_css(self):
         css = [
-            ".ds4dot { min-width: 22px; min-height: 22px; padding: 0;"
-            " border-radius: 999px; border: none; box-shadow: none; }",
+            ".ds4-hero-icon {"
+            " background-color: alpha(@accent_bg_color, 0.15);"
+            " color: @accent_color; border-radius: 999px; }",
+            ".ds4-hero-icon-offline {"
+            " background-color: alpha(@window_fg_color, 0.08);"
+            " color: alpha(@window_fg_color, 0.65); }",
+            ".ds4-badge { border-radius: 999px; padding: 4px 10px;"
+            " font-weight: 700; font-size: 0.82em; }",
+            ".ds4-badge-offline {"
+            " background-color: alpha(@window_fg_color, 0.08);"
+            " color: alpha(@window_fg_color, 0.7); }",
+            ".ds4-badge-usb { background-color: alpha(@accent_bg_color, 0.16);"
+            " color: @accent_color; }",
+            ".ds4-badge-bluetooth {"
+            " background-color: alpha(@success_bg_color, 0.18);"
+            " color: @success_color; }",
+            ".ds4-percent { font-size: 1.9em; font-weight: 800; }",
+            "levelbar.ds4-battery { min-height: 10px; }",
+            "levelbar.ds4-battery trough { min-height: 10px;"
+            " border-radius: 999px; }",
+            "levelbar.ds4-battery block { min-height: 10px;"
+            " border-radius: 999px; }",
             "levelbar.ds4-battery block.low { background-color: #e01b24; }",
             "levelbar.ds4-battery block.high { background-color: #f6d32d; }",
+            ".ds4dot { min-width: 22px; min-height: 22px; padding: 0;"
+            " border-radius: 999px; border: 3px solid transparent;"
+            " box-shadow: none; }",
+            ".ds4dot-selected { border-color: @accent_bg_color; }",
+            ".ds4-color-button { min-width: 28px; min-height: 28px;"
+            " border-radius: 999px; }",
         ]
         for index, (_name, rgb) in enumerate(PRESETS):
             css.append(
@@ -732,6 +933,15 @@ class Ds4Window(Adw.ApplicationWindow):
             provider,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
+
+    def _update_preset_selection(self):
+        if not hasattr(self, "preset_buttons"):
+            return
+        for (_name, rgb), button in zip(PRESETS, self.preset_buttons):
+            if tuple(self._color) == tuple(rgb):
+                button.add_css_class("ds4dot-selected")
+            else:
+                button.remove_css_class("ds4dot-selected")
 
     def _update_led_availability(self):
         base = self.led_base
@@ -747,6 +957,7 @@ class Ds4Window(Adw.ApplicationWindow):
             else:
                 self._led_switch_row_set(False)
             self._led_initialized = True
+            self._update_preset_selection()
         for row in (self.color_row, self.brightness_row, self.led_switch_row,
                     self.presets_row):
             row.set_visible(bool(base) and writable)
@@ -773,6 +984,7 @@ class Ds4Window(Adw.ApplicationWindow):
     def set_color(self, rgb):
         self._color = rgb
         self._set_color_button(*rgb)
+        self._update_preset_selection()
         self._ensure_led_on()
         self.apply_led()
 
@@ -783,11 +995,13 @@ class Ds4Window(Adw.ApplicationWindow):
             round(rgba.green * 255),
             round(rgba.blue * 255),
         )
+        self._update_preset_selection()
         self._ensure_led_on()
         self.apply_led()
 
     def on_brightness_changed(self, scale):
         self._brightness = scale.get_value()
+        self.brightness_value.set_label(f"{int(round(self._brightness))}%")
         self._ensure_led_on()
         self.apply_led()
 
@@ -853,6 +1067,9 @@ class Ds4Window(Adw.ApplicationWindow):
             subtitle="Desligado, o touchpad para de mover o cursor e clicar;"
             " o resto do controle continua igual",
         )
+        self.touchpad_row.add_prefix(
+            Gtk.Image.new_from_icon_name("input-touchpad-symbolic")
+        )
         self.touchpad_row.set_active(load_config()["touchpad_mouse"])
         self.touchpad_row.connect("notify::active", self.on_touchpad_toggle)
         group.add(self.touchpad_row)
@@ -885,14 +1102,24 @@ class Ds4Window(Adw.ApplicationWindow):
         self.page.add(group)
 
         self.strength_row = Adw.ActionRow(title="Intensidade")
+        self.strength_row.add_prefix(
+            Gtk.Image.new_from_icon_name("audio-volume-high-symbolic")
+        )
+        strength_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
         self.strength_scale = Gtk.Scale.new_with_range(
             Gtk.Orientation.HORIZONTAL, 0, 100, 5
         )
         self.strength_scale.set_value(70)
         self.strength_scale.set_draw_value(False)
-        self.strength_scale.set_size_request(180, -1)
+        self.strength_scale.set_size_request(160, -1)
         self.strength_scale.set_valign(Gtk.Align.CENTER)
-        self.strength_row.add_suffix(self.strength_scale)
+        self.strength_scale.connect("value-changed", self.on_strength_changed)
+        strength_box.append(self.strength_scale)
+        self.strength_value = Gtk.Label(label="70%")
+        self.strength_value.set_width_chars(4)
+        self.strength_value.add_css_class("numeric")
+        strength_box.append(self.strength_value)
+        self.strength_row.add_suffix(strength_box)
         group.add(self.strength_row)
 
         self.duration_row = Adw.SpinRow.new_with_range(100, 3000, 100)
@@ -902,11 +1129,17 @@ class Ds4Window(Adw.ApplicationWindow):
         group.add(self.duration_row)
 
         test_row = Adw.ActionRow(title="Testar", subtitle="Faz o controle vibrar")
+        test_row.add_prefix(
+            Gtk.Image.new_from_icon_name("media-playback-start-symbolic")
+        )
         self.test_button = Gtk.Button(label="Vibrar")
         self.test_button.set_valign(Gtk.Align.CENTER)
         self.test_button.connect("clicked", self.on_rumble)
         test_row.add_suffix(self.test_button)
         group.add(test_row)
+
+    def on_strength_changed(self, scale):
+        self.strength_value.set_label(f"{int(round(scale.get_value()))}%")
 
     def on_rumble(self, _button):
         path = find_event_device()
@@ -924,6 +1157,18 @@ class Ds4Window(Adw.ApplicationWindow):
 
     # -- combo ------------------------------------------------------------- #
 
+    def _combo_summary(self):
+        selected = [
+            label
+            for code, label in COMBO_CHOICES
+            if self.combo_rows[code].get_active()
+        ]
+        if not selected:
+            return "Nenhum botão marcado"
+        if len(selected) <= 4:
+            return " + ".join(selected)
+        return f"{len(selected)} botões selecionados"
+
     def _build_combo(self):
         config = load_config()
         group = Adw.PreferencesGroup(
@@ -932,13 +1177,23 @@ class Ds4Window(Adw.ApplicationWindow):
         )
         self.page.add(group)
 
+        self.combo_expander = Adw.ExpanderRow(
+            title="Botões do atalho",
+            subtitle="",
+        )
+        self.combo_expander.add_prefix(
+            Gtk.Image.new_from_icon_name("input-gaming-symbolic")
+        )
         self.combo_rows = {}
         selected = set(config["combo"])
         for code, label in COMBO_CHOICES:
             row = Adw.SwitchRow(title=label)
             row.set_active(code in selected)
-            group.add(row)
+            row.connect("notify::active", self.on_combo_toggled)
+            self.combo_expander.add_row(row)
             self.combo_rows[code] = row
+        self.combo_expander.set_subtitle(self._combo_summary())
+        group.add(self.combo_expander)
 
         self.hold_row = Adw.SpinRow.new_with_range(0.3, 3.0, 0.1)
         self.hold_row.set_title("Segurar por")
@@ -954,6 +1209,9 @@ class Ds4Window(Adw.ApplicationWindow):
         save_button.connect("clicked", self.on_save_combo)
         save_row.add_suffix(save_button)
         group.add(save_row)
+
+    def on_combo_toggled(self, _row, _param):
+        self.combo_expander.set_subtitle(self._combo_summary())
 
     def on_save_combo(self, _button):
         codes = [code for code, row in self.combo_rows.items() if row.get_active()]
@@ -1005,6 +1263,9 @@ class Ds4Window(Adw.ApplicationWindow):
             title="Iniciar com o sistema",
             subtitle="Abre esta janela ao entrar na sua conta",
         )
+        self.autostart_row.add_prefix(
+            Gtk.Image.new_from_icon_name("preferences-system-symbolic")
+        )
         self.autostart_row.set_active(autostart_enabled())
         self.autostart_row.connect("notify::active", self.on_autostart_toggle)
         group.add(self.autostart_row)
@@ -1013,6 +1274,11 @@ class Ds4Window(Adw.ApplicationWindow):
             title="Avisar bateria baixa",
             subtitle="Mostra uma notificação do sistema aos 15%",
         )
+        self.low_battery_row.add_prefix(
+            Gtk.Image.new_from_icon_name(
+                "preferences-system-notifications-symbolic"
+            )
+        )
         self.low_battery_row.set_active(load_config()["low_battery_notify"])
         self.low_battery_row.connect("notify::active", self.on_low_battery_toggle)
         group.add(self.low_battery_row)
@@ -1020,6 +1286,9 @@ class Ds4Window(Adw.ApplicationWindow):
         self.services_row = Adw.ActionRow(
             title="Segundo plano",
             subtitle="Atalho de desligar e touchpad funcionam sem esta janela",
+        )
+        self.services_row.add_prefix(
+            Gtk.Image.new_from_icon_name("emblem-system-symbolic")
         )
         group.add(self.services_row)
 
@@ -1054,16 +1323,35 @@ class Ds4Window(Adw.ApplicationWindow):
     def _build_about(self):
         group = Adw.PreferencesGroup(title="Sobre")
         self.page.add(group)
-        row = Adw.ActionRow(
+        self.about_row = Adw.ActionRow(
             title="DS4 Tool",
-            subtitle=f"versão {APP_VERSION} · DualShock 4 via USB ou Bluetooth",
+            subtitle=f"Versão {APP_VERSION} · DualShock 4 via USB ou Bluetooth",
+            activatable=True,
         )
-        group.add(row)
-        hint = Adw.ActionRow(
-            title="Atalho de desligar",
-            subtitle="Também funciona sem esta janela: o serviço roda em segundo plano",
+        self.about_row.add_prefix(
+            Gtk.Image.new_from_icon_name("input-gaming-symbolic")
         )
-        group.add(hint)
+        self.about_row.add_suffix(
+            Gtk.Image.new_from_icon_name("go-next-symbolic")
+        )
+        self.about_row.connect("activated", self.on_about)
+        group.add(self.about_row)
+
+    def on_about(self, *_args):
+        dialog = Adw.AboutDialog(
+            application_icon="input-gaming",
+            application_name="DS4 Tool",
+            developer_name="GigaWerts",
+            version=APP_VERSION,
+            comments=(
+                "Configura o LED, a vibração, o atalho de desligar e o "
+                "touchpad do DualShock 4, além de mostrar a bateria."
+            ),
+            website="https://github.com/GigaWerts/ds4-control",
+            issue_url="https://github.com/GigaWerts/ds4-control/issues",
+            copyright="© 2026 GigaWerts",
+        )
+        dialog.present(self)
 
 
 class Ds4App(Adw.Application):

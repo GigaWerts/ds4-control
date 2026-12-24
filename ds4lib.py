@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 APP_NAME = "DS4 Tool"
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 APP_ID = "io.github.felipe.Ds4Tool"
 SERVICE_NAME = "ds4-combo.service"
 AUTOSTART_PATH = os.path.expanduser(

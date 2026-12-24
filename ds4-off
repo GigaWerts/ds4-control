@@ -9,12 +9,15 @@ import os
 import subprocess
 import sys
 
-for _path in (
-    os.path.dirname(os.path.realpath(__file__)),
-    os.path.expanduser("~/.local/lib/ds4-tool"),
-):
-    if os.path.isfile(os.path.join(_path, "ds4lib.py")) and _path not in sys.path:
-        sys.path.insert(0, _path)
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if os.path.isfile(os.path.join(_HERE, "ds4lib.py")):
+    if _HERE in sys.path:
+        sys.path.remove(_HERE)
+    sys.path.insert(0, _HERE)
+else:
+    _LIB = os.path.expanduser("~/.local/lib/ds4-tool")
+    if _LIB not in sys.path:
+        sys.path.insert(0, _LIB)
 
 import ds4lib  # noqa: E402
 
